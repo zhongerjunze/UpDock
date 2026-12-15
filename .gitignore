@@ -1,0 +1,21 @@
+# 依赖与构建产物
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# 本机配置文件（.cargo/ 里可能含 target-dir、镜像等按机器而异的设置）
+.cargo/
+
+# 本机脚本（工具链路径按机器不同）
+dev.cmd
+run.cmd
+
+# 日志
+*.log
+
+# 运行时数据
+data/
+
+# 下载中断残留
+*.part
