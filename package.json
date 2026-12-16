@@ -1,7 +1,7 @@
 {
   "name": "updock",
   "productName": "UpDock",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "中文 GitHub 软件更新管理器：检查版本、镜像下载、校验哈希",

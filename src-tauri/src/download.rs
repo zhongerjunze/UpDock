@@ -49,18 +49,42 @@ where
     }
 
     let part = part_path(dest);
-    let existing = tokio::fs::metadata(&part)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
 
+    // 续传有时间上限：太旧的半成品直接丢弃，避免磁盘堆积和过期的远端文件
+    const PART_TTL_DAYS: u64 = 7;
+    let mut existing = 0u64;
+
+    if let Ok(meta) = tokio::fs::metadata(&part).await {
+        let fresh = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .map(|age| age < std::time::Duration::from_secs(PART_TTL_DAYS * 24 * 3600))
+            .unwrap_or(false);
+
+        if fresh {
+            existing = meta.len();
+        } else {
+            let _ = tokio::fs::remove_file(&part).await;
+        }
+    }
+
+    // 只限制「连接」和「两次收到数据之间的间隔」，不设总超时：
+    // 大文件经镜像下载可能要好几分钟，总超时会在中途把下载切断
+    //（曾把 108 MB 的包在 60 秒处断掉，报 error decoding response body）。
+    // 同时禁用 gzip：镜像常把二进制包标成 gzip 但内容并非合法 gzip。
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(30))
         .user_agent("UpDock")
+        .no_gzip()
         .build()
         .map_err(|e| format!("初始化网络客户端失败：{e}"))?;
 
-    let mut req = client.get(url).header("User-Agent", "UpDock");
+    let mut req = client
+        .get(url)
+        .header("User-Agent", "UpDock")
+        .header("Accept-Encoding", "identity");
     if existing > 0 {
         req = req.header("Range", format!("bytes={existing}-"));
     }
@@ -105,11 +129,12 @@ where
     while let Some(chunk) = res
         .chunk()
         .await
-        .map_err(|e| format!("读取数据流失败：{e}"))?
+        .map_err(|e| format!("读取数据流失败（超过 30 秒没有数据，或镜像异常）：{e}"))?
     {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             let _ = file.flush().await;
             drop(file);
+            // 保留 .part 以便续传；超过 7 天由下次下载自动清理
             return Err(CANCELLED.to_string());
         }
 
@@ -191,6 +216,7 @@ pub async fn measure_speed(url: &str, duration_secs: u64) -> Result<u64, String>
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .user_agent("UpDock")
+        .no_gzip()
         .build()
         .map_err(|e| format!("初始化网络客户端失败：{e}"))?;
 

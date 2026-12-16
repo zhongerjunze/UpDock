@@ -73,7 +73,6 @@ src-tauri/           后端（Tauri 2 / Rust）
   src/version.rs     版本号比较
   src/secret.rs      Token 的 DPAPI 加密
   examples/          冒烟测试示例
-DEV-PLAN.md          开发路线与阶段记录
 ```
 
 ## 开发
@@ -84,7 +83,6 @@ cargo test            # Rust 单元测试（40+ 项）
 cargo run --example probe   # 读本机卸载表条目的冒烟测试
 ```
 
-设计取舍与分阶段记录见 `DEV-PLAN.md`。
 
 ## 许可
 

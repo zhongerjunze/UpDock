@@ -67,12 +67,23 @@ pub struct CheckResult {
 }
 
 /// 把 Release 变成界面直接可用的结果：挑资产、套镜像、查哈希
-async fn build_check_result(release: github::ReleaseInfo, mirror: &str) -> CheckResult {
-    let criteria = github::PickCriteria {
-        arch: Arch::X64,
-        ..Default::default()
-    };
-    let picked = github::pick_asset(&release.assets, &criteria).cloned();
+async fn build_check_result(
+    release: github::ReleaseInfo,
+    mirror: &str,
+    remembered: Option<&str>,
+) -> CheckResult {
+    // 优先用上次下载过的那个资产；找不到再走默认挑拣
+    let mut picked: Option<github::Asset> = None;
+    if let Some(name) = remembered {
+        picked = release.assets.iter().find(|a| a.name == name).cloned();
+    }
+    if picked.is_none() {
+        let criteria = github::PickCriteria {
+            arch: Arch::X64,
+            ..Default::default()
+        };
+        picked = github::pick_asset(&release.assets, &criteria).cloned();
+    }
     let picked_url = picked
         .as_ref()
         .map(|a| github::apply_mirror(&a.download_url, mirror));
@@ -110,8 +121,29 @@ async fn build_check_result(release: github::ReleaseInfo, mirror: &str) -> Check
 #[tauri::command]
 async fn check_repo(repo: String, mirror: Option<String>) -> Result<CheckResult, String> {
     let token = stored_token();
-    let release = github::fetch_latest_release(&repo, token.as_deref(), None).await?;
-    Ok(build_check_result(release, mirror.as_deref().unwrap_or("")).await)
+    let mirror_str = mirror.as_deref().unwrap_or("");
+    let remembered = remembered_asset(&repo);
+    let release = github::fetch_latest_release(&repo, token.as_deref(), mirror_str).await?;
+    Ok(build_check_result(release, mirror_str, remembered.as_deref()).await)
+}
+
+/// 记住这个软件上次下载的资产名，下次检查时优先推荐它
+#[tauri::command]
+fn remember_asset(app_id: String, asset: String) -> Result<(), String> {
+    let s = store::Store::default_location();
+    let mut data = s.load();
+
+    let Some(app) = data.apps.iter_mut().find(|a| a.id == app_id) else {
+        return Ok(());
+    };
+
+    let name = asset.trim();
+    if name.is_empty() || app.last_asset.as_deref() == Some(name) {
+        return Ok(());
+    }
+
+    app.last_asset = Some(name.to_string());
+    s.save(&data).map_err(|e| format!("保存失败：{e}"))
 }
 
 /// 解析指定版本（用于自选版本下载）
@@ -122,8 +154,10 @@ async fn resolve_release(
     mirror: Option<String>,
 ) -> Result<CheckResult, String> {
     let token = stored_token();
-    let release = github::fetch_release_by_tag(&repo, &tag, token.as_deref(), None).await?;
-    Ok(build_check_result(release, mirror.as_deref().unwrap_or("")).await)
+    let mirror_str = mirror.as_deref().unwrap_or("");
+    let remembered = remembered_asset(&repo);
+    let release = github::fetch_release_by_tag(&repo, &tag, token.as_deref(), mirror_str).await?;
+    Ok(build_check_result(release, mirror_str, remembered.as_deref()).await)
 }
 
 /// 列出最近若干个版本
@@ -133,7 +167,8 @@ async fn fetch_releases(
     limit: Option<usize>,
 ) -> Result<Vec<github::ReleaseInfo>, String> {
     let token = stored_token();
-    github::list_releases(&repo, token.as_deref(), limit.unwrap_or(30)).await
+    let mirror = stored_mirror();
+    github::list_releases(&repo, token.as_deref(), limit.unwrap_or(30), &mirror).await
 }
 
 #[derive(Serialize)]
@@ -156,6 +191,49 @@ fn detect_version(display_name: Option<String>, exe_path: Option<String>) -> Det
 /// 正在进行的下载：task_id → 取消标志
 static CANCELS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
 
+/// 正在写入的目标文件，防止两个任务同时写同一个 `.part`
+static ACTIVE_DESTS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+fn active_dests() -> &'static Mutex<std::collections::HashSet<String>> {
+    ACTIVE_DESTS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 下载诊断日志：写在数据目录的 `download.log`，出问题时方便回看
+fn diag(msg: &str) {
+    let Some(path) = store::Store::default_location()
+        .file()
+        .parent()
+        .map(|d| d.join("download.log"))
+    else {
+        return;
+    };
+
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{secs} {msg}");
+    }
+}
+
+/// 借出目标文件；离开作用域自动归还
+struct ActiveDest(String);
+
+impl Drop for ActiveDest {
+    fn drop(&mut self) {
+        if let Ok(mut set) = active_dests().lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
 fn cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
     CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -169,8 +247,10 @@ fn cancel_download(task_id: String) -> bool {
 
     if let Some(flag) = map.get(&task_id) {
         flag.store(true, Ordering::SeqCst);
+        diag(&format!("cancel request task={task_id} (found)"));
         true
     } else {
+        diag(&format!("cancel request task={task_id} (not found)"));
         false
     }
 }
@@ -226,6 +306,20 @@ async fn download_asset(
 
     let dest = dir.join(file_name.trim());
 
+    // 同一个文件不允许两个任务同时写（推荐区和资产列表可能指向同一文件）
+    let dest_key = dest.display().to_string();
+    {
+        let Ok(mut set) = active_dests().lock() else {
+            return Err("内部状态异常".to_string());
+        };
+        if !set.insert(dest_key.clone()) {
+            return Err("这个文件已经在下载了".to_string());
+        }
+    }
+    let _dest_guard = ActiveDest(dest_key);
+
+    diag(&format!("start task={task_id} dest={}", _dest_guard.0));
+
     let cancel = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = cancels().lock() {
         map.insert(task_id.clone(), cancel.clone());
@@ -248,6 +342,11 @@ async fn download_asset(
 
     if let Ok(mut map) = cancels().lock() {
         map.remove(&task_id);
+    }
+
+    match &result {
+        Ok(o) => diag(&format!("done task={task_id} bytes={}", o.bytes)),
+        Err(e) => diag(&format!("fail task={task_id} err={e}")),
     }
 
     let outcome = result?;
@@ -381,6 +480,25 @@ fn set_token(token: Option<String>) -> Result<(), String> {
     s.save(&data).map_err(|e| format!("保存 Token 失败：{e}"))
 }
 
+/// 从配置里取镜像前缀（API 直连失败时回退用）
+fn stored_mirror() -> String {
+    store::Store::default_location()
+        .load()
+        .settings
+        .mirror_prefix
+}
+
+/// 这个仓库上次下载的资产名（推荐时优先考虑）
+fn remembered_asset(repo: &str) -> Option<String> {
+    store::Store::default_location()
+        .load()
+        .apps
+        .iter()
+        .find(|a| a.repo.eq_ignore_ascii_case(repo.trim()))
+        .and_then(|a| a.last_asset.clone())
+        .filter(|s| !s.is_empty())
+}
+
 /// 从配置里取 Token 并解密。解不开当作未设置，不阻塞请求。
 fn stored_token() -> Option<String> {
     let raw = store::Store::default_location().load().settings.token;
@@ -497,6 +615,58 @@ fn reveal_in_explorer(p: &std::path::Path) -> Result<(), String> {
 /// - **压缩包或未知类型：不尝试运行，改为在资源管理器里选中**，由用户自己解压
 ///
 /// 返回 `"run"` 或 `"reveal"`，界面据此显示不同提示。
+/// 打开文件夹：目录直接用资源管理器打开，文件则定位到所在目录
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+
+    if !p.exists() {
+        return Err("路径不存在".to_string());
+    }
+
+    if p.is_dir() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("explorer");
+            cmd.arg(&p);
+            cmd.creation_flags(0x0800_0000);
+            cmd.spawn().map_err(|e| format!("打开文件夹失败：{e}"))?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            Err("仅支持 Windows".to_string())
+        }
+    } else {
+        reveal_in_explorer(&p)
+    }
+}
+
+/// 用系统默认程序打开文件
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+
+    if !p.is_file() {
+        return Err("文件不存在".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.arg("/C").arg("start").arg("").arg(&p);
+        cmd.creation_flags(0x0800_0000);
+        cmd.spawn().map_err(|e| format!("打开文件失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows".to_string())
+    }
+}
+
 #[tauri::command]
 fn run_installer(path: String, app_id: Option<String>) -> Result<String, String> {
     let p = std::path::PathBuf::from(&path);
@@ -653,7 +823,10 @@ pub fn run() {
             set_token,
             paths_info,
             set_data_dir,
-            cancel_download
+            cancel_download,
+            open_folder,
+            open_file,
+            remember_asset
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");

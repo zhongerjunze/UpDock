@@ -101,15 +101,14 @@ impl From<RawAsset> for Asset {
 pub async fn fetch_latest_release(
     repo: &str,
     token: Option<&str>,
-    api_base: Option<&str>,
+    mirror: &str,
 ) -> Result<ReleaseInfo, String> {
     let (owner, name) = parse_repo_input(repo)
         .ok_or_else(|| "仓库地址格式不对，应为 owner/repo 或 GitHub 链接".to_string())?;
 
-    let base = api_base.unwrap_or(DEFAULT_API).trim_end_matches('/');
-    let url = format!("{base}/repos/{owner}/{name}/releases/latest");
+    let url = format!("{DEFAULT_API}/repos/{owner}/{name}/releases/latest");
 
-    let raw: RawRelease = request_json(&url, token).await?;
+    let raw: RawRelease = request_json(&url, token, mirror).await?;
     Ok(into_release(raw))
 }
 
@@ -118,7 +117,7 @@ pub async fn fetch_release_by_tag(
     repo: &str,
     tag: &str,
     token: Option<&str>,
-    api_base: Option<&str>,
+    mirror: &str,
 ) -> Result<ReleaseInfo, String> {
     let (owner, name) = parse_repo_input(repo)
         .ok_or_else(|| "仓库地址格式不对，应为 owner/repo 或 GitHub 链接".to_string())?;
@@ -128,10 +127,9 @@ pub async fn fetch_release_by_tag(
         return Err("版本号为空".to_string());
     }
 
-    let base = api_base.unwrap_or(DEFAULT_API).trim_end_matches('/');
-    let url = format!("{base}/repos/{owner}/{name}/releases/tags/{tag}");
+    let url = format!("{DEFAULT_API}/repos/{owner}/{name}/releases/tags/{tag}");
 
-    let raw: RawRelease = request_json(&url, token).await?;
+    let raw: RawRelease = request_json(&url, token, mirror).await?;
     Ok(into_release(raw))
 }
 
@@ -140,6 +138,7 @@ pub async fn list_releases(
     repo: &str,
     token: Option<&str>,
     limit: usize,
+    mirror: &str,
 ) -> Result<Vec<ReleaseInfo>, String> {
     let (owner, name) = parse_repo_input(repo)
         .ok_or_else(|| "仓库地址格式不对，应为 owner/repo 或 GitHub 链接".to_string())?;
@@ -149,7 +148,7 @@ pub async fn list_releases(
         "{DEFAULT_API}/repos/{owner}/{name}/releases?per_page={limit}"
     );
 
-    let raw: Vec<RawRelease> = request_json(&url, token).await?;
+    let raw: Vec<RawRelease> = request_json(&url, token, mirror).await?;
     Ok(raw.into_iter().map(into_release).collect())
 }
 
@@ -164,16 +163,31 @@ fn into_release(raw: RawRelease) -> ReleaseInfo {
     }
 }
 
-/// 统一的 GitHub 请求与错误映射
-async fn request_json<T: serde::de::DeserializeOwned>(
+/// API 请求失败的类型：只有网络层失败才值得走镜像重试
+enum ApiError {
+    Network(String),
+    Logic(String),
+}
+
+impl ApiError {
+    fn message(self) -> String {
+        match self {
+            ApiError::Network(m) | ApiError::Logic(m) => m,
+        }
+    }
+}
+
+/// 发起一次 GitHub API 请求
+async fn request_once<T: serde::de::DeserializeOwned>(
     url: &str,
     token: Option<&str>,
-) -> Result<T, String> {
+    timeout_secs: u64,
+) -> Result<T, ApiError> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs))
         .user_agent("UpDock")
         .build()
-        .map_err(|e| format!("初始化网络客户端失败：{e}"))?;
+        .map_err(|e| ApiError::Network(format!("初始化网络客户端失败：{e}")))?;
 
     let mut req = client
         .get(url)
@@ -189,22 +203,43 @@ async fn request_json<T: serde::de::DeserializeOwned>(
     let res = req
         .send()
         .await
-        .map_err(|e| format!("连接 GitHub 失败：{e}。可检查网络或换 API 地址。"))?;
+        .map_err(|e| ApiError::Network(format!("连接 GitHub 失败：{e}。可检查网络或换 API 地址。")))?;
 
     match res.status().as_u16() {
         200 => {}
-        404 => return Err("仓库或版本不存在".to_string()),
-        401 => return Err("GitHub Token 无效或已过期".to_string()),
+        404 => return Err(ApiError::Logic("仓库或版本不存在".to_string())),
+        401 => return Err(ApiError::Logic("GitHub Token 无效或已过期".to_string())),
         403 => {
-            return Err("GitHub API 限流（匿名 60 次/小时），请到设置里填一个 Token".to_string())
+            return Err(ApiError::Logic(
+                "GitHub API 限流（匿名 60 次/小时），请到设置里填一个 Token".to_string(),
+            ))
         }
-        429 => return Err("请求过于频繁，请稍后再试".to_string()),
-        code => return Err(format!("GitHub 返回 HTTP {code}")),
+        429 => return Err(ApiError::Logic("请求过于频繁，请稍后再试".to_string())),
+        code => return Err(ApiError::Logic(format!("GitHub 返回 HTTP {code}"))),
     }
 
     res.json()
         .await
-        .map_err(|e| format!("解析 GitHub 响应失败：{e}"))
+        .map_err(|e| ApiError::Network(format!("解析 GitHub 响应失败：{e}")))
+}
+
+/// 请求 GitHub API。直连失败或超时（8 秒）时，自动用选中节点前缀重试一次；
+/// API 明确返回了业务错误（404/401/403 等）则不再重试。
+async fn request_json<T: serde::de::DeserializeOwned>(
+    url: &str,
+    token: Option<&str>,
+    mirror: &str,
+) -> Result<T, String> {
+    match request_once::<T>(url, token, 8).await {
+        Ok(v) => Ok(v),
+        Err(ApiError::Network(first)) if !mirror.trim().is_empty() => {
+            let proxied = format!("{}/{}", mirror.trim().trim_end_matches('/'), url);
+            request_once::<T>(&proxied, token, 30)
+                .await
+                .map_err(|e| format!("{first}；走镜像也失败：{}", e.message()))
+        }
+        Err(e) => Err(e.message()),
+    }
 }
 
 pub struct PickCriteria {

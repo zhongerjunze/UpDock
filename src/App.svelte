@@ -20,6 +20,7 @@
     update_mode: string;
     last_tag: string | null;
     last_checked_at: string | null;
+    last_asset: string | null;
   };
 
   type Asset = {
@@ -89,6 +90,11 @@
   let unlisten: UnlistenFn | null = null;
 
   let showSettings = $state(false);
+  let showDownloads = $state(false);
+  let runningCount = $derived(Object.keys(progressMap).length);
+  let hasFinished = $derived(
+    Object.keys(assetResults).length + Object.keys(downloads).length > 0
+  );
   let mirrorDraft = $state('');
   let tokenDraft = $state('');
   let tokenSet = $state(false);
@@ -110,6 +116,9 @@
   let newNodeName = $state('');
   let newNodePrefix = $state('');
   let speeds = $state<Record<string, number>>({});
+  /// 用户主动点过取消的任务（用于区分「自己取消」和「意外中断」）
+  const userCancelled = new Set<string>();
+
   let testing = $state<Record<string, boolean>>({});
   let testingAll = $state(false);
   let versions = $state<ReleaseInfo[]>([]);
@@ -206,7 +215,7 @@
     }
   }
 
-  /// 并发 3 个地检查全部软件，避免一次性打满 API 限额
+  /// 并发 5 个地检查全部软件，避免一次性打满 API 限额
   async function checkAll() {
     if (checkingAll || apps.length === 0) return;
 
@@ -222,7 +231,7 @@
     };
 
     try {
-      await Promise.all([worker(), worker(), worker()]);
+      await Promise.all(Array.from({ length: 5 }, () => worker()));
     } finally {
       checkingAll = false;
     }
@@ -276,6 +285,9 @@
     const key = `picked:${appId}`;
     if (!r?.picked || progressMap[key]) return;
 
+    // 记住这个资产，下次推荐优先它
+    invoke('remember_asset', { appId, asset: r.picked.name }).catch(() => {});
+
     startTask(key);
 
     const cleared = { ...downloads };
@@ -306,8 +318,10 @@
       }
     } catch (e) {
       const msg = String(e);
-      if (!msg.includes('取消')) globalError = msg;
+      const mine = msg.includes('取消');
+      if (!mine || !userCancelled.has(key)) globalError = msg;
     } finally {
+      userCancelled.delete(key);
       endTask(key);
     }
   }
@@ -317,6 +331,9 @@
   async function downloadListAsset(appId: string, asset: Asset) {
     const key = `asset:${appId}:${asset.id}`;
     if (progressMap[key]) return;
+
+    // 记住这个资产，下次推荐优先它
+    invoke('remember_asset', { appId, asset: asset.name }).catch(() => {});
 
     startTask(key);
 
@@ -332,14 +349,17 @@
       assetResults = { ...assetResults, [key]: res };
     } catch (e) {
       const msg = String(e);
-      if (!msg.includes('取消')) globalError = msg;
+      const mine = msg.includes('取消');
+      if (!mine || !userCancelled.has(key)) globalError = msg;
     } finally {
+      userCancelled.delete(key);
       endTask(key);
     }
   }
 
   /// 取消一个正在进行的下载
   async function cancelTask(key: string) {
+    userCancelled.add(key);
     try {
       await invoke('cancel_download', { taskId: key });
     } catch {
@@ -347,9 +367,100 @@
     }
   }
 
+  type DTask = {
+    key: string;
+    name: string;
+    running: boolean;
+    pct: number;
+    speed: number;
+    path: string;
+    hashOk: boolean | null;
+  };
+
+  /// 从任务 key 找文件名（asset:appId:assetId 或 picked:appId）
+  function taskName(key: string): string {
+    if (key.startsWith('picked:')) {
+      return results[key.slice('picked:'.length)]?.picked?.name ?? '下载';
+    }
+    const [, appId, assetId] = key.split(':');
+    const r = results[appId];
+    const a = r?.release.assets.find((x) => String(x.id) === assetId);
+    return a?.name ?? '下载';
+  }
+
+  /// 下载任务列表：进行中在前，已完成在后
+  let downloadTasks = $derived.by((): DTask[] => {
+    const out: DTask[] = [];
+
+    for (const [key, p] of Object.entries(progressMap)) {
+      out.push({
+        key,
+        name: taskName(key),
+        running: true,
+        pct: pctOf(key),
+        speed: p.speed,
+        path: '',
+        hashOk: null
+      });
+    }
+
+    for (const [key, res] of Object.entries(assetResults)) {
+      out.push({
+        key,
+        name: taskName(key),
+        running: false,
+        pct: 100,
+        speed: 0,
+        path: res.path,
+        hashOk: res.hash_ok
+      });
+    }
+
+    for (const [appId, res] of Object.entries(downloads)) {
+      out.push({
+        key: `picked:${appId}`,
+        name: taskName(`picked:${appId}`),
+        running: false,
+        pct: 100,
+        speed: 0,
+        path: res.path,
+        hashOk: res.hash_ok
+      });
+    }
+
+    return out;
+  });
+
+  /// 清除已完成的下载记录（文件保留在磁盘上）
+  function clearFinished() {
+    assetResults = {};
+    downloads = {};
+    actions = {};
+  }
+
+  /// 用系统默认程序打开文件
+  async function openFile(path: string) {
+    if (!path) return;
+    try {
+      await invoke('open_file', { path });
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  /// 打开文件夹（目录直接打开；文件则定位）
+  async function openFolder(path: string) {
+    if (!path) return;
+    try {
+      await invoke('open_folder', { path });
+    } catch (e) {
+      settingsMsg = String(e);
+    }
+  }
+
   /// 打开已下载文件所在的文件夹（zip / dmg 之类只能定位）
   function revealDownloaded(path: string) {
-    invoke('run_installer', { path, appId: null }).catch((e) => {
+    invoke('open_folder', { path }).catch((e) => {
       globalError = String(e);
     });
   }
@@ -649,10 +760,56 @@
       <span class="tag">更新坞</span>
     </div>
     <div class="top-actions">
-      <span class="ver">v{version}</span>
-      <button class="icon-btn" onclick={openSettings} title="下载源设置">⚙</button>
+      <button
+        class="icon-btn dl-btn"
+        class:active={showDownloads}
+        onclick={() => (showDownloads = !showDownloads)}
+        title="下载"
+        >↓{#if runningCount > 0}<span class="dl-badge">{runningCount}</span>{/if}</button
+      >
+      <button class="icon-btn" onclick={openSettings} title="设置">⚙</button>
     </div>
   </header>
+
+  {#if showDownloads}
+    <div class="dl-backdrop" onclick={() => (showDownloads = false)}></div>
+    <div class="dl-panel">
+      <div class="dl-head">
+        <span class="dl-title">下载</span>
+        {#if hasFinished}
+          <button class="link-btn" onclick={clearFinished}>清除已完成</button>
+        {/if}
+      </div>
+      <div class="dl-list">
+        {#if downloadTasks.length === 0}
+          <div class="dl-empty">暂无下载</div>
+        {/if}
+        {#each downloadTasks as t (t.key)}
+          <div class="dl-item">
+            {#if t.running}
+              <div class="dl-row">
+                <span class="dl-name" title={t.name}>{t.name}</span>
+                <button class="icon-btn tiny" title="取消" onclick={() => cancelTask(t.key)}>×</button>
+              </div>
+              <div class="dl-bar"><span class="dl-fill" style="width:{t.pct}%"></span></div>
+              <div class="dl-meta">{Math.round(t.pct)}% · {fmtSpeed(t.speed)}</div>
+            {:else}
+              <div class="dl-row">
+                <span class="dl-name" title={t.name}>{t.name}</span>
+                <span class="dl-state" class:bad={t.hashOk === false}>
+                  {t.hashOk === false ? '校验失败' : t.hashOk === true ? '校验通过' : '已完成'}
+                </span>
+              </div>
+              <div class="dl-actions">
+                <button class="link-btn" onclick={() => openFile(t.path)}>打开文件</button>
+                <button class="link-btn" onclick={() => revealDownloaded(t.path)}>打开文件夹</button>
+              </div>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
 
   <main class="content">
     <section class="adder">
@@ -805,19 +962,31 @@
                       {:else}
                         <span class="sum">无 SHA256SUMS</span>
                       {/if}
-                      <button
-                        class="btn small"
-                        onclick={() => downloadPicked(app.id, false)}
-                        disabled={!!progressMap[`picked:${app.id}`]}
-                      >
-                        {progressMap[`picked:${app.id}`] ? '下载中…' : '下载'}
-                      </button>
-                      <button
-                        class="btn small ghost"
-                        onclick={() => downloadPicked(app.id, true)}
-                        disabled={!!progressMap[`picked:${app.id}`]}
-                      >{canRun(r.picked.name) ? '下载并打开' : '下载并定位'}</button
-                      >
+                      <span class="picked-actions">
+                        {#if downloads[app.id]}
+                          <button class="btn small" onclick={() => openFile(downloads[app.id].path)}
+                            >打开文件</button
+                          >
+                          <button
+                            class="btn small ghost"
+                            onclick={() => revealDownloaded(downloads[app.id].path)}>打开文件夹</button
+                          >
+                        {:else}
+                          <button
+                            class="btn small"
+                            onclick={() => downloadPicked(app.id, false)}
+                            disabled={!!progressMap[`picked:${app.id}`]}
+                          >
+                            {progressMap[`picked:${app.id}`] ? '下载中…' : '下载'}
+                          </button>
+                          <button
+                            class="btn small ghost"
+                            onclick={() => downloadPicked(app.id, true)}
+                            disabled={!!progressMap[`picked:${app.id}`]}
+                          >{canRun(r.picked.name) ? '下载并打开' : '下载并定位'}</button
+                          >
+                        {/if}
+                      </span>
                     </div>
 
                     {#if progressMap[`picked:${app.id}`]}
@@ -886,7 +1055,15 @@
                     {#each assetsFor(r) as a (a.id)}
                       {@const akey = `asset:${app.id}:${a.id}`}
                       <div class="asset" class:is-picked={r.picked?.id === a.id}>
-                        <span class="asset-name">{a.name}</span>
+                        {#if assetResults[akey]}
+                          <button
+                            class="asset-name as-link"
+                            title={assetResults[akey].path}
+                            onclick={() => openFile(assetResults[akey].path)}>{a.name}</button
+                          >
+                        {:else}
+                          <span class="asset-name">{a.name}</span>
+                        {/if}
                         <span class="platform">{platformOf(a.name)}</span>
                         <span class="asset-size">{fmtSize(a.size)}</span>
                         {#if progressMap[akey]}
@@ -904,8 +1081,9 @@
                         {:else if assetResults[akey]}
                           <button
                             class="btn mini ghost"
-                            title={assetResults[akey].path}
-                            onclick={() => revealDownloaded(assetResults[akey].path)}>已下载</button
+                            title="在文件夹中定位"
+                            onclick={() => revealDownloaded(assetResults[akey].path)}
+                            >打开文件夹</button
                           >
                         {:else}
                           <button class="btn mini" onclick={() => downloadListAsset(app.id, a)}
@@ -924,6 +1102,8 @@
     {/if}
 
     <footer class="status">
+      <span class="ver">v{version}</span>
+      <span class="sep">·</span>
       <span class:ok={bridge === 'ok'} class:fail={bridge === 'fail'}>
         {bridge === 'ok' ? `IPC 正常 · ${rustc}` : bridge === 'fail' ? 'IPC 失败' : 'IPC 连接中…'}
       </span>
@@ -1014,22 +1194,34 @@
 
             <div class="field">
               <span class="field-label">下载目录</span>
-              <input
-                class="input"
-                bind:value={dirDraft}
-                placeholder={paths?.download_dir ?? '留空使用系统下载文件夹'}
-                spellcheck="false"
-              />
+              <div class="node-add">
+                <input
+                  class="input"
+                  bind:value={dirDraft}
+                  placeholder={paths?.download_dir ?? '留空使用系统下载文件夹'}
+                  spellcheck="false"
+                />
+                <button
+                  class="btn small ghost"
+                  onclick={() => openFolder(dirDraft.trim() || paths?.download_dir || '')}>打开</button
+                >
+              </div>
             </div>
 
             <div class="field">
               <span class="field-label">数据目录</span>
-              <input
-                class="input"
-                bind:value={dataDirDraft}
-                placeholder={paths?.default_data_dir ?? ''}
-                spellcheck="false"
-              />
+              <div class="node-add">
+                <input
+                  class="input"
+                  bind:value={dataDirDraft}
+                  placeholder={paths?.default_data_dir ?? ''}
+                  spellcheck="false"
+                />
+                <button
+                  class="btn small ghost"
+                  onclick={() => openFolder(dataDirDraft.trim() || paths?.data_dir || '')}>打开</button
+                >
+              </div>
             </div>
           </section>
 
@@ -1479,8 +1671,12 @@
     color: var(--muted);
   }
 
-  .picked .btn {
+  .picked-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     margin-left: auto;
+    flex: none;
   }
 
   .sum {
@@ -1609,6 +1805,20 @@
     min-width: 0;
   }
 
+  .asset-name.as-link {
+    text-align: left;
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    color: var(--text);
+  }
+
+  .asset-name.as-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+
   .platform {
     font-size: 10.5px;
     color: var(--muted);
@@ -1619,9 +1829,9 @@
   }
 
   .btn.mini {
-    height: 22px;
-    padding: 0 9px;
-    font-size: 11px;
+    height: 20px;
+    padding: 0 8px;
+    font-size: 10.5px;
     border-radius: 5px;
   }
 
@@ -1717,6 +1927,10 @@
     flex-wrap: wrap;
   }
 
+  .status .ver {
+    font-size: inherit;
+  }
+
   .status .ok {
     color: var(--ok);
   }
@@ -1742,6 +1956,137 @@
     display: grid;
     place-items: center;
     z-index: 20;
+  }
+
+  .dl-btn {
+    position: relative;
+  }
+
+  .dl-btn.active {
+    color: var(--accent);
+  }
+
+  .dl-badge {
+    position: absolute;
+    top: -3px;
+    right: -3px;
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3px;
+    border-radius: 7px;
+    background: var(--accent);
+    color: #fff;
+    font-size: 9px;
+    line-height: 14px;
+    text-align: center;
+  }
+
+  .dl-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+  }
+
+  .dl-panel {
+    position: fixed;
+    top: 56px;
+    right: 20px;
+    width: 380px;
+    max-width: calc(100vw - 40px);
+    max-height: 70vh;
+    overflow: auto;
+    background: var(--surface);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    box-shadow: 0 12px 32px rgba(20, 24, 33, 0.16);
+    z-index: 50;
+    padding: 10px 0 6px;
+  }
+
+  .dl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 14px 8px;
+    border-bottom: 1px solid var(--border-color);
+  }
+
+  .dl-title {
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .dl-list {
+    padding: 4px 0;
+  }
+
+  .dl-empty {
+    padding: 26px 14px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .dl-item {
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border-color);
+  }
+
+  .dl-item:last-child {
+    border-bottom: none;
+  }
+
+  .dl-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .dl-name {
+    font-family: 'Cascadia Mono', Consolas, monospace;
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .dl-state {
+    font-size: 11px;
+    color: var(--ok);
+    flex: none;
+  }
+
+  .dl-state.bad {
+    color: var(--danger);
+  }
+
+  .dl-bar {
+    height: 4px;
+    margin: 6px 0 4px;
+    background: var(--bg);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+
+  .dl-fill {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    border-radius: 2px;
+    transition: width 0.25s;
+  }
+
+  .dl-meta {
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .dl-actions {
+    display: flex;
+    gap: 10px;
+    margin-top: 6px;
   }
 
   .panel {

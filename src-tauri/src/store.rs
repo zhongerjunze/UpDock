@@ -71,6 +71,9 @@ pub struct TrackedApp {
     /// 上次检查到的版本号，用于启动时先显示缓存
     #[serde(default)]
     pub last_tag: Option<String>,
+    /// 上次下载的资产名（推荐资产时优先考虑它）
+    #[serde(default)]
+    pub last_asset: Option<String>,
 }
 
 impl TrackedApp {
@@ -92,6 +95,7 @@ impl TrackedApp {
             ignored_until: None,
             last_checked_at: None,
             last_tag: None,
+            last_asset: None,
         }
     }
 }
