@@ -146,6 +146,75 @@ fn remember_asset(app_id: String, asset: String) -> Result<(), String> {
     s.save(&data).map_err(|e| format!("保存失败：{e}"))
 }
 
+/// 修改单个应用的选项：skip_version / ignored_until / update_mode（仅下载 / 下载并打开）
+#[tauri::command]
+fn set_app_option(app_id: String, key: String, value: Option<String>) -> Result<(), String> {
+    let s = store::Store::default_location();
+    let mut data = s.load();
+
+    let Some(app) = data.apps.iter_mut().find(|a| a.id == app_id) else {
+        return Err("找不到这个应用".to_string());
+    };
+
+    let v = value.map(|x| x.trim().to_string()).filter(|x| !x.is_empty());
+
+    match key.as_str() {
+        "skip_version" => app.skip_version = v,
+        "ignored_until" => app.ignored_until = v,
+        "update_mode" => {
+            app.update_mode = match v.as_deref() {
+                Some("download-only") => store::UpdateMode::DownloadOnly,
+                _ => store::UpdateMode::DownloadOpen,
+            };
+        }
+        _ => return Err(format!("未知选项：{key}")),
+    }
+
+    s.save(&data).map_err(|e| format!("保存失败：{e}"))
+}
+
+/// 一条已完成下载的记录（持久化到 downloads.json）
+#[derive(Serialize, Deserialize, Clone)]
+pub struct DownloadRecord {
+    pub key: String,
+    pub name: String,
+    pub path: String,
+    pub hash_ok: Option<bool>,
+    #[serde(default)]
+    pub time: u64,
+}
+
+fn downloads_file() -> Option<std::path::PathBuf> {
+    store::Store::default_location()
+        .file()
+        .parent()
+        .map(|d| d.join("downloads.json"))
+}
+
+#[tauri::command]
+fn load_download_history() -> Vec<DownloadRecord> {
+    let Some(path) = downloads_file() else {
+        return Vec::new();
+    };
+
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<DownloadRecord>>(&s).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_download_history(records: Vec<DownloadRecord>) -> Result<(), String> {
+    let Some(path) = downloads_file() else {
+        return Ok(());
+    };
+
+    let text = serde_json::to_string_pretty(&records)
+        .map_err(|e| format!("序列化下载记录失败：{e}"))?;
+
+    std::fs::write(&path, text).map_err(|e| format!("保存下载记录失败：{e}"))
+}
+
 /// 解析指定版本（用于自选版本下载）
 #[tauri::command]
 async fn resolve_release(
@@ -212,6 +281,15 @@ fn diag(msg: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+
+    // 日志超过 200 KB 就轮转一次，避免无限增长
+    const MAX_LOG_BYTES: u64 = 200 * 1024;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > MAX_LOG_BYTES {
+            let old = path.with_extension("log.old");
+            let _ = std::fs::rename(&path, old);
+        }
+    }
 
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -293,6 +371,8 @@ async fn download_asset(
         || file_name.contains('/')
         || file_name.contains('\\')
         || file_name.contains("..")
+        || file_name.contains(':')
+        || file_name.contains('\0')
     {
         return Err("文件名非法".to_string());
     }
@@ -643,7 +723,20 @@ fn open_folder(path: String) -> Result<(), String> {
     }
 }
 
-/// 用系统默认程序打开文件
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut std::ffi::c_void,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show_cmd: i32,
+    ) -> *mut std::ffi::c_void;
+}
+
+/// 用系统默认程序打开文件（ShellExecuteW，不经过 shell）
 #[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
     let p = std::path::PathBuf::from(&path);
@@ -654,11 +747,25 @@ fn open_file(path: String) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("cmd");
-        cmd.arg("/C").arg("start").arg("").arg(&p);
-        cmd.creation_flags(0x0800_0000);
-        cmd.spawn().map_err(|e| format!("打开文件失败：{e}"))?;
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+
+        let h = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+
+        // 返回值 > 32 表示成功
+        if (h as isize) <= 32 {
+            return Err("打开文件失败".to_string());
+        }
+
         Ok(())
     }
     #[cfg(not(windows))]
@@ -826,7 +933,10 @@ pub fn run() {
             cancel_download,
             open_folder,
             open_file,
-            remember_asset
+            remember_asset,
+            set_app_option,
+            load_download_history,
+            save_download_history
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");

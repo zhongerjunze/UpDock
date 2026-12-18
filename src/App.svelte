@@ -2,6 +2,8 @@
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import DownloadsPanel from './DownloadsPanel.svelte';
+  import SettingsPanel from './SettingsPanel.svelte';
 
   type StoreInfo = {
     app_count: number;
@@ -21,6 +23,16 @@
     last_tag: string | null;
     last_checked_at: string | null;
     last_asset: string | null;
+    skip_version: string | null;
+    ignored_until: string | null;
+  };
+
+  type DownloadRecord = {
+    key: string;
+    name: string;
+    path: string;
+    hash_ok: boolean | null;
+    time: number;
   };
 
   type Asset = {
@@ -91,6 +103,10 @@
 
   let showSettings = $state(false);
   let showDownloads = $state(false);
+  let searchQuery = $state('');
+  let sortMode = $state<'default' | 'update'>('default');
+  let theme = $state<'auto' | 'light' | 'dark'>('auto');
+  let historyNames = $state<Record<string, string>>({});
   let runningCount = $derived(Object.keys(progressMap).length);
   let hasFinished = $derived(
     Object.keys(assetResults).length + Object.keys(downloads).length > 0
@@ -126,7 +142,35 @@
   let pickingVersion = $state<string | null>(null);
   let actions = $state<Record<string, string>>({});
 
+  function applyTheme() {
+    const dark =
+      theme === 'dark' ||
+      (theme === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  }
+
+  function setTheme(v: string) {
+    theme = v === 'dark' || v === 'light' ? v : 'auto';
+    try {
+      localStorage.setItem('updock-theme', theme);
+    } catch {
+      // 忽略存储失败
+    }
+    applyTheme();
+  }
+
   onMount(async () => {
+    try {
+      const saved = localStorage.getItem('updock-theme');
+      if (saved === 'dark' || saved === 'light' || saved === 'auto') theme = saved;
+    } catch {
+      // 忽略
+    }
+    applyTheme();
+    window
+      .matchMedia('(prefers-color-scheme: dark)')
+      .addEventListener('change', applyTheme);
+
     try {
       const info = await invoke<{ version: string; rustc: string }>('app_info');
       version = info.version;
@@ -134,6 +178,23 @@
       bridge = 'ok';
       store = await invoke<StoreInfo>('store_summary');
       apps = await invoke<TrackedApp[]>('list_apps');
+
+      // 恢复上次的下载记录（文件还在磁盘上）
+      const hist = await invoke<DownloadRecord[]>('load_download_history');
+      if (hist.length) {
+        const ar = { ...assetResults };
+        const dl = { ...downloads };
+        const names: Record<string, string> = {};
+        for (const h of hist) {
+          names[h.key] = h.name;
+          const res: DownloadResult = { path: h.path, sha256: '', bytes: 0, hash_ok: h.hash_ok };
+          if (h.key.startsWith('asset:')) ar[h.key] = res;
+          else if (h.key.startsWith('picked:')) dl[h.key.slice('picked:'.length)] = res;
+        }
+        assetResults = ar;
+        downloads = dl;
+        historyNames = names;
+      }
     } catch (e) {
       globalError = String(e);
       bridge = 'fail';
@@ -304,6 +365,7 @@
         taskId: key
       });
       downloads = { ...downloads, [appId]: res };
+      persistHistory();
 
       if (openAfter && res.hash_ok !== false) {
         try {
@@ -347,6 +409,7 @@
         taskId: key
       });
       assetResults = { ...assetResults, [key]: res };
+      persistHistory();
     } catch (e) {
       const msg = String(e);
       const mine = msg.includes('取消');
@@ -387,6 +450,23 @@
     const a = r?.release.assets.find((x) => String(x.id) === assetId);
     return a?.name ?? '下载';
   }
+
+  /// 应用列表：搜索过滤 + 可更新优先排序
+  let visibleApps = $derived.by(() => {
+    let list = apps;
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      list = list.filter(
+        (a) => a.display_name.toLowerCase().includes(q) || a.repo.toLowerCase().includes(q)
+      );
+    }
+    if (sortMode === 'update') {
+      list = [...list].sort(
+        (a, b) => (newerMap[b.id] === true ? 1 : 0) - (newerMap[a.id] === true ? 1 : 0)
+      );
+    }
+    return list;
+  });
 
   /// 下载任务列表：进行中在前，已完成在后
   let downloadTasks = $derived.by((): DTask[] => {
@@ -436,6 +516,8 @@
     assetResults = {};
     downloads = {};
     actions = {};
+    historyNames = {};
+    persistHistory();
   }
 
   /// 用系统默认程序打开文件
@@ -446,6 +528,67 @@
     } catch (e) {
       globalError = String(e);
     }
+  }
+
+  function isSkipped(app: TrackedApp, r?: CheckResult): boolean {
+    return !!r && !!app.skip_version && app.skip_version === r.release.tag;
+  }
+
+  function isIgnored(app: TrackedApp): boolean {
+    if (!app.ignored_until) return false;
+    const t = new Date(app.ignored_until).getTime();
+    return !Number.isNaN(t) && t > Date.now();
+  }
+
+  async function setOption(appId: string, key: string, value: string | null) {
+    try {
+      await invoke('set_app_option', { appId, key, value });
+      await refresh();
+    } catch (e) {
+      globalError = String(e);
+    }
+  }
+
+  function toggleSkip(app: TrackedApp, r?: CheckResult) {
+    if (!r) return;
+    const same = app.skip_version === r.release.tag;
+    setOption(app.id, 'skip_version', same ? null : r.release.tag);
+  }
+
+  function ignoreDays(app: TrackedApp, days: number) {
+    if (isIgnored(app)) {
+      setOption(app.id, 'ignored_until', null);
+      return;
+    }
+    const d = new Date(Date.now() + days * 24 * 3600 * 1000);
+    const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    setOption(app.id, 'ignored_until', iso);
+  }
+
+  /// 把当前已完成记录写回 downloads.json
+  function persistHistory() {
+    const recs: DownloadRecord[] = [];
+    const now = Date.now();
+    for (const [key, res] of Object.entries(assetResults)) {
+      recs.push({
+        key,
+        name: historyNames[key] ?? taskName(key),
+        path: res.path,
+        hash_ok: res.hash_ok,
+        time: now
+      });
+    }
+    for (const [appId, res] of Object.entries(downloads)) {
+      const key = `picked:${appId}`;
+      recs.push({
+        key,
+        name: historyNames[key] ?? taskName(key),
+        path: res.path,
+        hash_ok: res.hash_ok,
+        time: now
+      });
+    }
+    invoke('save_download_history', { records: recs }).catch(() => {});
   }
 
   /// 打开文件夹（目录直接打开；文件则定位）
@@ -686,8 +829,14 @@
     savingSettings = true;
     settingsMsg = '';
     try {
+      const mp = mirrorDraft.trim();
+      if (mp && !/^https?:\/\//i.test(mp)) {
+        settingsMsg = '镜像前缀需要以 http:// 或 https:// 开头';
+        return;
+      }
+
       const view = await invoke<SettingsView>('load_settings');
-      view.mirror_prefix = mirrorDraft.trim();
+      view.mirror_prefix = mp;
       view.download_dir = dirDraft.trim();
       view.mirrors = mirrors;
       await invoke('save_settings', { view });
@@ -772,43 +921,15 @@
   </header>
 
   {#if showDownloads}
-    <div class="dl-backdrop" onclick={() => (showDownloads = false)}></div>
-    <div class="dl-panel">
-      <div class="dl-head">
-        <span class="dl-title">下载</span>
-        {#if hasFinished}
-          <button class="link-btn" onclick={clearFinished}>清除已完成</button>
-        {/if}
-      </div>
-      <div class="dl-list">
-        {#if downloadTasks.length === 0}
-          <div class="dl-empty">暂无下载</div>
-        {/if}
-        {#each downloadTasks as t (t.key)}
-          <div class="dl-item">
-            {#if t.running}
-              <div class="dl-row">
-                <span class="dl-name" title={t.name}>{t.name}</span>
-                <button class="icon-btn tiny" title="取消" onclick={() => cancelTask(t.key)}>×</button>
-              </div>
-              <div class="dl-bar"><span class="dl-fill" style="width:{t.pct}%"></span></div>
-              <div class="dl-meta">{Math.round(t.pct)}% · {fmtSpeed(t.speed)}</div>
-            {:else}
-              <div class="dl-row">
-                <span class="dl-name" title={t.name}>{t.name}</span>
-                <span class="dl-state" class:bad={t.hashOk === false}>
-                  {t.hashOk === false ? '校验失败' : t.hashOk === true ? '校验通过' : '已完成'}
-                </span>
-              </div>
-              <div class="dl-actions">
-                <button class="link-btn" onclick={() => openFile(t.path)}>打开文件</button>
-                <button class="link-btn" onclick={() => revealDownloaded(t.path)}>打开文件夹</button>
-              </div>
-            {/if}
-          </div>
-        {/each}
-      </div>
-    </div>
+    <DownloadsPanel
+      tasks={downloadTasks}
+      {hasFinished}
+      onCancel={cancelTask}
+      onOpenFile={openFile}
+      onReveal={revealDownloaded}
+      onClear={clearFinished}
+      onClose={() => (showDownloads = false)}
+    />
   {/if}
 
   <main class="content">
@@ -838,13 +959,29 @@
     {:else}
       <div class="list-head">
         <span class="list-title">{apps.length} 个软件</span>
-        <button class="btn small ghost" onclick={checkAll} disabled={checkingAll}>
-          {checkingAll ? '检查中…' : '全部检查'}
-        </button>
+        <div class="list-tools">
+          <input
+            class="input search"
+            bind:value={searchQuery}
+            placeholder="搜索名称或仓库"
+            spellcheck="false"
+          />
+          <select class="input sort" bind:value={sortMode}>
+            <option value="default">默认排序</option>
+            <option value="update">可更新优先</option>
+          </select>
+          <button class="btn small ghost" onclick={checkAll} disabled={checkingAll}>
+            {checkingAll ? '检查中…' : '全部检查'}
+          </button>
+        </div>
       </div>
 
+      {#if visibleApps.length === 0}
+        <p class="hint">没有匹配的软件</p>
+      {/if}
+
       <div class="list">
-        {#each apps as app (app.id)}
+        {#each visibleApps as app (app.id)}
           {@const r = results[app.id]}
           {@const d = downloads[app.id]}
           {@const open = expandedId === app.id}
@@ -858,8 +995,12 @@
                   {:else if app.last_tag}
                     <span class="ver-badge cached" title="上次检查的结果">{app.last_tag}</span>
                   {/if}
-                  {#if r && newerMap[app.id] === true}
+                  {#if r && newerMap[app.id] === true && !isSkipped(app, r) && !isIgnored(app)}
                     <span class="badge-upd">可更新</span>
+                  {:else if r && isSkipped(app, r)}
+                    <span class="badge-unknown">已跳过</span>
+                  {:else if r && isIgnored(app)}
+                    <span class="badge-unknown">已忽略</span>
                   {:else if r && newerMap[app.id] === false}
                     <span class="badge-ok">已是最新</span>
                   {:else if r}
@@ -1094,6 +1235,28 @@
                     {/each}
                   </div>
                 {/if}
+
+                {#if r}
+                  <div class="app-options">
+                    <span class="opt-label">选项</span>
+                    <button class="link-btn" onclick={() => toggleSkip(app, r)}>
+                      {app.skip_version === r.release.tag ? '取消跳过' : '跳过此版本'}
+                    </button>
+                    <button class="link-btn" onclick={() => ignoreDays(app, 7)}>
+                      {isIgnored(app) ? '取消忽略' : '忽略 7 天'}
+                    </button>
+                    <label class="opt-mode">
+                      默认动作
+                      <select
+                        value={app.update_mode}
+                        onchange={(e) => setOption(app.id, 'update_mode', e.currentTarget.value)}
+                      >
+                        <option value="download-only">仅下载</option>
+                        <option value="download-open">下载并打开</option>
+                      </select>
+                    </label>
+                  </div>
+                {/if}
               </div>
             {/if}
           </section>
@@ -1117,145 +1280,33 @@
   </main>
 
   {#if showSettings}
-    <div
-      class="overlay"
-      role="presentation"
-      onclick={(e) => e.target === e.currentTarget && (showSettings = false)}
-    >
-      <div class="panel settings-panel">
-        <div class="panel-head">
-          <h2>设置</h2>
-          <button class="icon-btn" onclick={() => (showSettings = false)} title="关闭">×</button>
-        </div>
-
-        <div class="panel-body">
-          <section class="group">
-            <div class="group-title">镜像节点</div>
-
-            <div class="node-list">
-              <div class="node" class:active={mirrorDraft === ''} onclick={() => selectNode('')}>
-                <span class="node-check">{mirrorDraft === '' ? '✓' : ''}</span>
-                <span class="node-name">直连 GitHub</span>
-                <span class="node-speed">{speedText('')}</span>
-                <button
-                  class="node-test"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    testOne('');
-                  }}
-                  disabled={!!testing['']}
-                  >{testing[''] ? '测试中' : '测速'}</button
-                >
-              </div>
-
-              {#each mirrors as n (n.prefix)}
-                <div
-                  class="node"
-                  class:active={mirrorDraft === n.prefix}
-                  onclick={() => selectNode(n.prefix)}
-                >
-                  <span class="node-check">{mirrorDraft === n.prefix ? '✓' : ''}</span>
-                  <span class="node-name" title={n.prefix}>{n.name}</span>
-                  <span class="node-speed">{speedText(n.prefix)}</span>
-                  <button
-                    class="node-test"
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      testOne(n.prefix);
-                    }}
-                    disabled={!!testing[n.prefix]}
-                    >{testing[n.prefix] ? '测试中' : '测速'}</button
-                  >
-                  <button
-                    class="icon-btn"
-                    title="删除"
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      removeNode(n.prefix);
-                    }}>×</button
-                  >
-                </div>
-              {/each}
-            </div>
-
-            <div class="node-add">
-              <input class="input" bind:value={newNodeName} placeholder="名称（可空）" spellcheck="false" />
-              <input class="input" bind:value={newNodePrefix} placeholder="https://..." spellcheck="false" />
-              <button class="btn small" onclick={addNode} disabled={!newNodePrefix.trim()}>添加</button>
-            </div>
-
-            <button class="btn small ghost full" onclick={testAll} disabled={testingAll}>
-              {testingAll ? '测速中…' : '测速全部'}
-            </button>
-          </section>
-
-          <section class="group">
-            <div class="group-title">存储</div>
-
-            <div class="field">
-              <span class="field-label">下载目录</span>
-              <div class="node-add">
-                <input
-                  class="input"
-                  bind:value={dirDraft}
-                  placeholder={paths?.download_dir ?? '留空使用系统下载文件夹'}
-                  spellcheck="false"
-                />
-                <button
-                  class="btn small ghost"
-                  onclick={() => openFolder(dirDraft.trim() || paths?.download_dir || '')}>打开</button
-                >
-              </div>
-            </div>
-
-            <div class="field">
-              <span class="field-label">数据目录</span>
-              <div class="node-add">
-                <input
-                  class="input"
-                  bind:value={dataDirDraft}
-                  placeholder={paths?.default_data_dir ?? ''}
-                  spellcheck="false"
-                />
-                <button
-                  class="btn small ghost"
-                  onclick={() => openFolder(dataDirDraft.trim() || paths?.data_dir || '')}>打开</button
-                >
-              </div>
-            </div>
-          </section>
-
-          <section class="group">
-            <div class="group-title">GitHub</div>
-
-            <div class="field">
-              <span class="field-label">
-                Token
-                {#if tokenSet}<span class="badge-ok">已设置</span>{/if}
-              </span>
-              <div class="node-add">
-                <input
-                  class="input"
-                  bind:value={tokenDraft}
-                  placeholder={tokenSet ? '已保存，留空保持不变' : 'ghp_...（匿名 60 次/小时，填后 5000）'}
-                  spellcheck="false"
-                />
-                {#if tokenSet}
-                  <button class="btn small ghost" onclick={clearToken}>清除</button>
-                {/if}
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <div class="panel-foot">
-          <span class="msg">{settingsMsg}</span>
-          <button class="btn small" onclick={saveMirror} disabled={savingSettings}>
-            {savingSettings ? '保存中…' : '保存'}
-          </button>
-        </div>
-      </div>
-    </div>
+    <SettingsPanel
+      bind:mirrorDraft
+      bind:tokenDraft
+      bind:dirDraft
+      bind:dataDirDraft
+      bind:newNodeName
+      bind:newNodePrefix
+      {mirrors}
+      {tokenSet}
+      {paths}
+      {settingsMsg}
+      {savingSettings}
+      {testing}
+      {testingAll}
+      {speeds}
+      {theme}
+      onClose={() => (showSettings = false)}
+      onSave={saveMirror}
+      onAddNode={addNode}
+      onRemoveNode={removeNode}
+      onTestOne={testOne}
+      onTestAll={testAll}
+      onSelectNode={selectNode}
+      onClearToken={clearToken}
+      onOpenFolder={openFolder}
+      onSetTheme={setTheme}
+    />
   {/if}
 
   {#if notesApp && results[notesApp.id]}
@@ -1318,1116 +1369,4 @@
   {/if}
 </div>
 
-<style>
-  .shell {
-    display: flex;
-    flex-direction: column;
-    height: 100vh;
-  }
 
-  .topbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0 20px;
-    height: 52px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border-color);
-    flex: none;
-  }
-
-  .brand {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-  }
-
-  .logo {
-    color: var(--accent);
-    font-size: 18px;
-  }
-
-  .name {
-    font-size: 16px;
-    font-weight: 500;
-    letter-spacing: 0.2px;
-  }
-
-  .tag {
-    font-size: 12px;
-    color: var(--muted);
-  }
-
-  .ver {
-    font-size: 12px;
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .top-actions {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-
-  .icon-btn {
-    width: 26px;
-    height: 26px;
-    display: grid;
-    place-items: center;
-    font-size: 14px;
-    line-height: 1;
-    color: var(--muted);
-    background: transparent;
-    border: none;
-    border-radius: 6px;
-    cursor: pointer;
-  }
-
-  .icon-btn:hover {
-    background: var(--bg);
-    color: var(--text);
-  }
-
-  .content {
-    flex: 1;
-    overflow: auto;
-    padding: 22px 24px;
-    max-width: 860px;
-    width: 100%;
-    margin: 0 auto;
-  }
-
-  .adder {
-    display: flex;
-    gap: 8px;
-    margin-bottom: 16px;
-  }
-
-  .input {
-    flex: 1;
-    height: 38px;
-    padding: 0 12px;
-    font: inherit;
-    font-size: 13.5px;
-    color: var(--text);
-    background: var(--surface);
-    border: 1px solid var(--border-color);
-    border-radius: 8px;
-    outline: none;
-  }
-
-  .input:focus {
-    border-color: var(--accent);
-  }
-
-  .btn {
-    height: 38px;
-    padding: 0 20px;
-    font: inherit;
-    font-size: 13.5px;
-    color: #fff;
-    background: var(--accent);
-    border: none;
-    border-radius: 8px;
-    cursor: pointer;
-    flex: none;
-  }
-
-  .btn:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  .btn.small {
-    height: 28px;
-    padding: 0 14px;
-    font-size: 12.5px;
-  }
-
-  .btn.ghost {
-    color: var(--text);
-    background: var(--bg);
-    border: 1px solid var(--border-color);
-  }
-
-  .btn.ghost:hover:not(:disabled) {
-    border-color: var(--accent);
-    color: var(--accent);
-  }
-
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--border-color);
-    border-radius: 12px;
-    padding: 20px 22px;
-  }
-
-  .card.empty h1 {
-    margin: 0 0 8px;
-    font-size: 18px;
-    font-weight: 500;
-  }
-
-  .card.empty p {
-    margin: 0 0 10px;
-    color: var(--muted);
-    font-size: 13.5px;
-    line-height: 1.65;
-  }
-
-  .card.empty .tip {
-    margin: 0;
-    font-size: 12.5px;
-  }
-
-  .list {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .list-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 8px;
-  }
-
-  .list-title {
-    font-size: 12px;
-    color: var(--muted);
-  }
-
-  .app-card {
-    background: var(--surface);
-    border: 1px solid var(--border-color);
-    border-radius: 10px;
-    overflow: hidden;
-  }
-
-  .app-card.open {
-    border-color: #d9dEEA;
-  }
-
-  .app-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 12px 16px;
-    cursor: pointer;
-  }
-
-  .app-row:hover {
-    background: #fafbfe;
-  }
-
-  .app-main {
-    min-width: 0;
-  }
-
-  .app-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 4px;
-    flex-wrap: wrap;
-  }
-
-  .app-name {
-    font-size: 14px;
-    font-weight: 500;
-    color: var(--text);
-  }
-
-  .ver-badge {
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 11.5px;
-    color: var(--accent);
-    background: var(--bg);
-    border-radius: 5px;
-    padding: 1px 7px;
-  }
-
-  .ver-badge.cached {
-    color: var(--muted);
-    background: transparent;
-    border: 1px dashed var(--border-color);
-  }
-
-  .badge-upd {
-    font-size: 10.5px;
-    color: var(--warn);
-    background: var(--warn-bg);
-    border-radius: 4px;
-    padding: 1px 6px;
-  }
-
-  .app-meta {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11.5px;
-    color: var(--muted);
-    flex-wrap: wrap;
-  }
-
-  .app-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex: none;
-  }
-
-  .app-body {
-    border-top: 1px solid var(--border-color);
-    padding: 16px;
-    background: #fcfcfe;
-  }
-
-  .hint {
-    margin: 0;
-    font-size: 12.5px;
-    color: var(--muted);
-  }
-
-  .compare {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    margin-bottom: 14px;
-    flex-wrap: wrap;
-  }
-
-  .cmp-item {
-    display: flex;
-    align-items: baseline;
-    gap: 6px;
-  }
-
-  .cmp-label {
-    font-size: 11.5px;
-    color: var(--muted);
-  }
-
-  .cmp-value {
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 13px;
-    color: var(--muted);
-  }
-
-  .cmp-value.strong {
-    color: var(--accent);
-    font-size: 15px;
-  }
-
-  .arrow {
-    color: var(--border-color);
-  }
-
-  .cmp-date {
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-left: auto;
-  }
-
-  code {
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 12px;
-    color: var(--muted);
-  }
-
-  .dot {
-    color: var(--border-color);
-  }
-
-  .picked {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 12px 14px;
-    background: var(--ok-bg);
-    border-radius: 8px;
-    margin-bottom: 14px;
-  }
-
-  .picked-label {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--ok);
-  }
-
-  .picked-name {
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 12.5px;
-    color: var(--text);
-    word-break: break-all;
-  }
-
-  .picked-size {
-    font-size: 12px;
-    color: var(--muted);
-  }
-
-  .picked-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-left: auto;
-    flex: none;
-  }
-
-  .sum {
-    font-size: 11px;
-    color: var(--muted);
-  }
-
-  .sum.ok {
-    color: var(--ok);
-  }
-
-  .progress {
-    margin: 0 0 14px;
-  }
-
-  .bar {
-    height: 6px;
-    background: var(--border-color);
-    border-radius: 3px;
-    overflow: hidden;
-  }
-
-  .fill {
-    height: 100%;
-    background: var(--accent);
-    transition: width 0.2s linear;
-  }
-
-  .progress-meta {
-    display: flex;
-    justify-content: space-between;
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-top: 6px;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .done {
-    margin-bottom: 14px;
-    padding: 12px 14px;
-    background: var(--ok-bg);
-    border-radius: 8px;
-    font-size: 12px;
-  }
-
-  .done.bad {
-    background: var(--danger-bg);
-  }
-
-  .done-title {
-    font-weight: 500;
-    color: var(--ok);
-    margin-bottom: 6px;
-  }
-
-  .done.bad .done-title {
-    color: var(--danger);
-  }
-
-  .done-path {
-    display: block;
-    word-break: break-all;
-    margin-bottom: 4px;
-  }
-
-  .done-hash {
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 10.5px;
-    color: var(--muted);
-    word-break: break-all;
-  }
-
-  .assets-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 8px;
-    flex-wrap: wrap;
-  }
-
-  .assets-title {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text);
-  }
-
-  .filters {
-    display: flex;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-
-  .chip.tiny {
-    font-size: 11px;
-    padding: 2px 9px;
-  }
-
-  .chip.active {
-    color: var(--accent);
-    border-color: var(--accent);
-    background: var(--ok-bg);
-  }
-
-  .asset {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 6px 10px;
-    border-radius: 6px;
-    font-size: 12.5px;
-    color: var(--muted);
-  }
-
-  .asset.is-picked {
-    background: var(--surface);
-    color: var(--text);
-  }
-
-  .asset-name {
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 12px;
-    word-break: break-all;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .asset-name.as-link {
-    text-align: left;
-    background: none;
-    border: none;
-    padding: 0;
-    cursor: pointer;
-    color: var(--text);
-  }
-
-  .asset-name.as-link:hover {
-    color: var(--accent);
-    text-decoration: underline;
-  }
-
-  .platform {
-    font-size: 10.5px;
-    color: var(--muted);
-    background: var(--bg);
-    border-radius: 4px;
-    padding: 1px 6px;
-    flex: none;
-  }
-
-  .btn.mini {
-    height: 20px;
-    padding: 0 8px;
-    font-size: 10.5px;
-    border-radius: 5px;
-  }
-
-  .icon-btn.tiny {
-    width: 18px;
-    height: 18px;
-    font-size: 12px;
-    border-radius: 4px;
-    flex: none;
-  }
-
-  .link-btn {
-    font: inherit;
-    font-size: 11px;
-    color: var(--muted);
-    background: none;
-    border: none;
-    padding: 0 2px;
-    cursor: pointer;
-  }
-
-  .link-btn:hover {
-    color: var(--danger);
-    text-decoration: underline;
-  }
-
-  .progress-right {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .mini {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex: none;
-    width: 120px;
-    justify-content: flex-end;
-  }
-
-  .mini-bar {
-    flex: 1;
-    height: 4px;
-    background: var(--border-color);
-    border-radius: 2px;
-    overflow: hidden;
-  }
-
-  .mini-fill {
-    display: block;
-    height: 100%;
-    background: var(--accent);
-    transition: width 0.2s linear;
-  }
-
-  .mini-pct {
-    font-size: 10.5px;
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
-    width: 32px;
-    text-align: right;
-    flex: none;
-  }
-
-  .asset-size {
-    flex: none;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .alert {
-    padding: 10px 14px;
-    margin-bottom: 14px;
-    font-size: 12.5px;
-    color: var(--danger);
-    background: var(--danger-bg);
-    border-radius: 8px;
-    line-height: 1.6;
-  }
-
-  .alert.subtle {
-    color: var(--warn);
-    background: var(--warn-bg);
-  }
-
-  .status {
-    margin-top: 18px;
-    font-size: 11.5px;
-    color: var(--muted);
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  .status .ver {
-    font-size: inherit;
-  }
-
-  .status .ok {
-    color: var(--ok);
-  }
-
-  .status .fail {
-    color: var(--danger);
-  }
-
-  .status .sep {
-    color: var(--border-color);
-  }
-
-  .status .path {
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 11px;
-    word-break: break-all;
-  }
-
-  .overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(20, 24, 33, 0.28);
-    display: grid;
-    place-items: center;
-    z-index: 20;
-  }
-
-  .dl-btn {
-    position: relative;
-  }
-
-  .dl-btn.active {
-    color: var(--accent);
-  }
-
-  .dl-badge {
-    position: absolute;
-    top: -3px;
-    right: -3px;
-    min-width: 14px;
-    height: 14px;
-    padding: 0 3px;
-    border-radius: 7px;
-    background: var(--accent);
-    color: #fff;
-    font-size: 9px;
-    line-height: 14px;
-    text-align: center;
-  }
-
-  .dl-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 40;
-  }
-
-  .dl-panel {
-    position: fixed;
-    top: 56px;
-    right: 20px;
-    width: 380px;
-    max-width: calc(100vw - 40px);
-    max-height: 70vh;
-    overflow: auto;
-    background: var(--surface);
-    border: 1px solid var(--border-color);
-    border-radius: 10px;
-    box-shadow: 0 12px 32px rgba(20, 24, 33, 0.16);
-    z-index: 50;
-    padding: 10px 0 6px;
-  }
-
-  .dl-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0 14px 8px;
-    border-bottom: 1px solid var(--border-color);
-  }
-
-  .dl-title {
-    font-size: 13px;
-    font-weight: 600;
-  }
-
-  .dl-list {
-    padding: 4px 0;
-  }
-
-  .dl-empty {
-    padding: 26px 14px;
-    text-align: center;
-    font-size: 12px;
-    color: var(--muted);
-  }
-
-  .dl-item {
-    padding: 8px 14px;
-    border-bottom: 1px solid var(--border-color);
-  }
-
-  .dl-item:last-child {
-    border-bottom: none;
-  }
-
-  .dl-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .dl-name {
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 12px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
-
-  .dl-state {
-    font-size: 11px;
-    color: var(--ok);
-    flex: none;
-  }
-
-  .dl-state.bad {
-    color: var(--danger);
-  }
-
-  .dl-bar {
-    height: 4px;
-    margin: 6px 0 4px;
-    background: var(--bg);
-    border-radius: 2px;
-    overflow: hidden;
-  }
-
-  .dl-fill {
-    display: block;
-    height: 100%;
-    background: var(--accent);
-    border-radius: 2px;
-    transition: width 0.25s;
-  }
-
-  .dl-meta {
-    font-size: 11px;
-    color: var(--muted);
-  }
-
-  .dl-actions {
-    display: flex;
-    gap: 10px;
-    margin-top: 6px;
-  }
-
-  .panel {
-    width: 520px;
-    max-width: calc(100vw - 48px);
-    background: var(--surface);
-    border-radius: 12px;
-    padding: 20px 22px;
-    box-shadow: 0 12px 32px rgba(20, 24, 33, 0.16);
-  }
-
-  .settings-panel {
-    width: 560px;
-    max-height: 86vh;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .settings-panel .panel-head {
-    padding: 16px 20px 12px;
-    margin-bottom: 0;
-    border-bottom: 1px solid var(--border-color);
-  }
-
-  .panel-body {
-    flex: 1;
-    overflow: auto;
-    padding: 2px 20px 6px;
-  }
-
-  .group {
-    padding: 14px 0;
-    border-bottom: 1px solid var(--border-color);
-  }
-
-  .group:last-child {
-    border-bottom: none;
-  }
-
-  .group-title {
-    font-size: 11px;
-    color: var(--muted);
-    letter-spacing: 0.6px;
-    margin-bottom: 10px;
-  }
-
-  .settings-panel .panel-foot {
-    padding: 12px 20px;
-    margin: 0;
-    border-top: 1px solid var(--border-color);
-  }
-
-  .panel-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 10px;
-  }
-
-  .panel-head h2 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 500;
-  }
-
-  .panel-desc {
-    margin: 0 0 12px;
-    font-size: 12.5px;
-    color: var(--muted);
-    line-height: 1.7;
-  }
-
-  .presets {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin: 6px 0 12px;
-  }
-
-  .field {
-    display: block;
-    margin-bottom: 10px;
-  }
-
-  /* 不在 flex 容器里的输入框要显式撑满，否则只有浏览器默认宽度 */
-  .field > .input {
-    display: block;
-    width: 100%;
-  }
-
-  .field-label {
-    display: block;
-    font-size: 11.5px;
-    color: var(--muted);
-    margin-bottom: 5px;
-  }
-
-  .field-hint {
-    display: block;
-    margin-top: 5px;
-    font-size: 11px;
-    color: var(--muted);
-    line-height: 1.6;
-  }
-
-  .node-list {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    margin-bottom: 10px;
-    max-height: 220px;
-    overflow: auto;
-  }
-
-  .node {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 8px;
-    border: 1px solid var(--border-color);
-    border-radius: 8px;
-    font-size: 12px;
-    cursor: pointer;
-  }
-
-  .node:hover {
-    background: #fafbfe;
-  }
-
-  .node-check {
-    width: 12px;
-    font-size: 11px;
-    color: var(--accent);
-    flex: none;
-    text-align: center;
-  }
-
-  .node-test {
-    font: inherit;
-    font-size: 11px;
-    color: var(--muted);
-    background: none;
-    border: none;
-    padding: 2px 4px;
-    cursor: pointer;
-    flex: none;
-  }
-
-  .node-test:hover:not(:disabled) {
-    color: var(--accent);
-  }
-
-  .node-test:disabled {
-    color: var(--border-color);
-    cursor: default;
-  }
-
-  .node.active {
-    border-color: var(--accent);
-    background: var(--ok-bg);
-  }
-
-  .node-name {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text);
-  }
-
-  .node-speed {
-    font-size: 11px;
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
-    flex: none;
-    width: 66px;
-    text-align: right;
-  }
-
-  .node-add {
-    display: flex;
-    gap: 6px;
-    margin-bottom: 8px;
-  }
-
-  .node-add .input {
-    flex: 1;
-    height: 32px;
-    font-size: 12.5px;
-  }
-
-  .btn.small.full {
-    width: 100%;
-  }
-
-  .ver-input {
-    width: 100px;
-    height: 26px;
-    padding: 0 8px;
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 12px;
-    color: var(--text);
-    background: var(--surface);
-    border: 1px solid var(--border-color);
-    border-radius: 6px;
-    outline: none;
-  }
-
-  .ver-input:focus {
-    border-color: var(--accent);
-  }
-
-  .badge-ok {
-    font-size: 10.5px;
-    color: var(--ok);
-    background: var(--ok-bg);
-    border-radius: 4px;
-    padding: 1px 6px;
-  }
-
-  .badge-unknown {
-    font-size: 10.5px;
-    color: var(--muted);
-    background: var(--bg);
-    border-radius: 4px;
-    padding: 1px 6px;
-  }
-
-  .notes-panel {
-    width: 680px;
-  }
-
-  .notes {
-    margin: 0;
-    max-height: 58vh;
-    overflow: auto;
-    padding: 12px 14px;
-    background: var(--bg);
-    border-radius: 8px;
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 12px;
-    line-height: 1.7;
-    color: var(--text);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .versions-panel {
-    width: 560px;
-  }
-
-  .version-list {
-    max-height: 56vh;
-    overflow: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .version-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    width: 100%;
-    padding: 9px 12px;
-    font: inherit;
-    text-align: left;
-    color: var(--text);
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    cursor: pointer;
-  }
-
-  .version-row:hover:not(:disabled) {
-    background: var(--bg);
-    border-color: var(--border-color);
-  }
-
-  .version-row:disabled {
-    cursor: default;
-    opacity: 0.7;
-  }
-
-  .v-tag {
-    font-family: 'Cascadia Mono', Consolas, monospace;
-    font-size: 12.5px;
-    color: var(--accent);
-    flex: none;
-  }
-
-  .v-date {
-    font-size: 11.5px;
-    color: var(--muted);
-  }
-
-  .v-assets {
-    font-size: 11.5px;
-    color: var(--muted);
-  }
-
-  .v-loading {
-    margin-left: auto;
-    font-size: 11.5px;
-    color: var(--accent);
-  }
-
-  .badge {
-    font-size: 10.5px;
-    color: var(--warn);
-    background: var(--warn-bg);
-    border-radius: 4px;
-    padding: 1px 6px;
-  }
-
-  .chip {
-    font: inherit;
-    font-size: 12px;
-    color: var(--muted);
-    background: var(--bg);
-    border: 1px solid var(--border-color);
-    border-radius: 999px;
-    padding: 4px 12px;
-    cursor: pointer;
-  }
-
-  .chip:hover {
-    color: var(--text);
-    border-color: var(--accent);
-  }
-
-  .panel-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .msg {
-    font-size: 12px;
-    color: var(--ok);
-  }
-</style>
