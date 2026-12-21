@@ -5,7 +5,7 @@
   "private": true,
   "type": "module",
   "description": "中文 GitHub 软件更新管理器：检查版本、镜像下载、校验哈希",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

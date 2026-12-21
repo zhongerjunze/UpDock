@@ -1,5 +1,7 @@
 # UpDock（更新坞）
 
+![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue)
+
 中文的 Windows 软件更新管理器：追踪 GitHub 仓库的最新 Release，挑出适合本机的安装包，支持镜像下载、SHA256 校验、任意资产下载与节点测速。
 
 技术栈：**Tauri 2 + Rust + Svelte 5 + Vite 6 + TypeScript**。界面全中文。
@@ -86,4 +88,10 @@ cargo run --example probe   # 读本机卸载表条目的冒烟测试
 
 ## 许可
 
-MIT
+[MITNC-1.0](https://github.com/the-shop/mitnc)（MIT + NO CLAUDE License，`LicenseRef-MITNC-1.0`）。
+
+- **对其他人/公司**：与 MIT 相同——免费使用、修改、分发、商用、售卖，保留版权声明与排除条款即可
+- **对 Anthropic PBC 及其关联方、员工，以及 Claude 系列产品与爬虫**：不授予任何权利，禁止访问、爬取、训练、微调、蒸馏、评估或以任何方式使用本作品
+- 这不是 OSI 认可的开源协议，属于 source-available（源码可用）许可
+
+完整条款见 [LICENSE](LICENSE)。

@@ -2,7 +2,7 @@
 name = "updock"
 version = "0.1.2"
 description = "中文 GitHub 软件更新管理器"
-license = "MIT"
+license-file = "../LICENSE"
 edition = "2021"
 rust-version = "1.92"
 
