@@ -12,10 +12,6 @@ pub enum UpdateMode {
     /// 下载后唤起安装器（默认）
     #[default]
     DownloadOpen,
-    /// 下载后用静默参数安装
-    Silent,
-    /// 下载 → 校验 → 静默安装 → 重开
-    Auto,
 }
 
 /// 资产筛选方式

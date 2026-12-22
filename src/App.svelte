@@ -487,7 +487,7 @@
     for (const [key, res] of Object.entries(assetResults)) {
       out.push({
         key,
-        name: taskName(key),
+        name: historyNames[key] ?? taskName(key),
         running: false,
         pct: 100,
         speed: 0,
@@ -499,7 +499,7 @@
     for (const [appId, res] of Object.entries(downloads)) {
       out.push({
         key: `picked:${appId}`,
-        name: taskName(`picked:${appId}`),
+        name: historyNames[`picked:${appId}`] ?? taskName(`picked:${appId}`),
         running: false,
         pct: 100,
         speed: 0,
@@ -1113,18 +1113,27 @@
                             onclick={() => revealDownloaded(downloads[app.id].path)}>打开文件夹</button
                           >
                         {:else}
+                          {@const canOpen = canRun(r.picked.name)}
+                          {@const openDefault = app.update_mode === 'download-open'}
+                          {@const busy = !!progressMap[`picked:${app.id}`]}
                           <button
                             class="btn small"
-                            onclick={() => downloadPicked(app.id, false)}
-                            disabled={!!progressMap[`picked:${app.id}`]}
+                            onclick={() => downloadPicked(app.id, openDefault)}
+                            disabled={busy}
                           >
-                            {progressMap[`picked:${app.id}`] ? '下载中…' : '下载'}
+                            {busy
+                              ? '下载中…'
+                              : openDefault
+                                ? canOpen
+                                  ? '下载并打开'
+                                  : '下载并定位'
+                                : '下载'}
                           </button>
                           <button
                             class="btn small ghost"
-                            onclick={() => downloadPicked(app.id, true)}
-                            disabled={!!progressMap[`picked:${app.id}`]}
-                          >{canRun(r.picked.name) ? '下载并打开' : '下载并定位'}</button
+                            onclick={() => downloadPicked(app.id, !openDefault)}
+                            disabled={busy}
+                          >{openDefault ? '仅下载' : canOpen ? '下载并打开' : '下载并定位'}</button
                           >
                         {/if}
                       </span>
